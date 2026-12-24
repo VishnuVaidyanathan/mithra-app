@@ -14,6 +14,8 @@ Endpoints:
     POST /process   — run one conversation turn through RCC + Claude
     POST /reset     — reset a session
     POST /tick      — advance decay timer between turns
+    GET  /hunger    — read Mithra's hunger (its one open question)
+    POST /hunger    — creator only: set the question, report work or learning
     GET  /health    — health check
     GET  /          — serves the frontend (frontend/index.html)
 """
@@ -21,7 +23,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -49,6 +53,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from rcc import ReflexCoreContinuum
+from rcc.core.hunger import HungerLayer, DEFAULT_FEED
 
 
 # ---------------------------------------------------------------------------
@@ -100,6 +105,117 @@ def get_session(session_id: str, api_key: str = "") -> Session:
 
 
 # ---------------------------------------------------------------------------
+# Hunger: Mithra's one open question
+# ---------------------------------------------------------------------------
+# Every RCC layer reacts to a message. Hunger is the one layer that moves while
+# nobody is talking: it rises with the time the question has been left alone.
+#
+# There is ONE hunger for the whole app, not one per visitor. It is Mithra's
+# own question, so it must outlive a browser tab. It is saved to a small file.
+#
+#   MITHRA_QUESTION      the open question (set by the creator; "" = no hunger)
+#   MITHRA_HUNGER_FILE   where the state is kept (put it on a Railway volume,
+#                        or a restart starts the hunger from zero)
+#   MITHRA_ADMIN_TOKEN   needed to change anything through POST /hunger
+#
+# Visitors cannot set the question. It goes into the system prompt, so only the
+# creator may write it.
+
+HUNGER_FILE = Path(os.getenv("MITHRA_HUNGER_FILE", str(ROOT / "data" / "hunger.json")))
+WORKING_WINDOW_S = 300.0   # a talk about the question within this gap is work, not idle time
+
+_hunger = HungerLayer(os.getenv("MITHRA_QUESTION", "").strip())
+_hunger_clock = time.time()     # last moment idle time was counted
+_hunger_last_work = 0.0         # last moment a turn touched the question
+_hunger_last_save = 0.0
+
+_STOP = {
+    "what", "when", "where", "which", "while", "with", "would", "could", "should",
+    "have", "does", "that", "this", "there", "their", "them", "then", "than",
+    "from", "into", "about", "your", "yours", "will", "been", "being", "were",
+    "they", "some", "more", "most", "very", "just", "like", "also", "really",
+}
+
+
+def _words(text: str) -> set[str]:
+    parts = re.split(r"[\s.,!?;:\"'()\[\]{}<>/\\|\-]+", (text or "").lower())
+    return {w for w in parts if len(w) >= 4 and w not in _STOP}
+
+
+def touches_question(text: str) -> bool:
+    """True when the message shares a content word with the open question."""
+    return bool(_hunger.has_question and (_words(text) & _words(_hunger.question)))
+
+
+def hunger_save(force: bool = False) -> None:
+    global _hunger_last_save
+    now = time.time()
+    if not force and now - _hunger_last_save < 60:
+        return
+    try:
+        HUNGER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        HUNGER_FILE.write_text(json.dumps({
+            "question":  _hunger._question,
+            "level":     _hunger._level,
+            "stuck":     _hunger._stuck,
+            "unapplied": _hunger._unapplied,
+            "unfed_s":   _hunger._unfed_s,
+            "fed_count": _hunger._fed_count,
+            "clock":     _hunger_clock,
+        }, ensure_ascii=False))
+        _hunger_last_save = now
+    except OSError:
+        pass   # hunger is not worth failing a reply for
+
+
+def hunger_load() -> None:
+    """Pick up where the last run stopped. Time the server was down counts as idle."""
+    global _hunger_clock
+    try:
+        d = json.loads(HUNGER_FILE.read_text())
+    except (OSError, ValueError):
+        return
+    env_q = _hunger.question
+    if env_q and d.get("question") != env_q:
+        return                      # the creator changed the question: start fresh
+    if not env_q:
+        _hunger.set_question(str(d.get("question", "")))
+    _hunger._level     = float(d.get("level", 0.0))
+    _hunger._stuck     = float(d.get("stuck", 0.0))
+    _hunger._unapplied = float(d.get("unapplied", 0.0))
+    _hunger._unfed_s   = float(d.get("unfed_s", 0.0))
+    _hunger._fed_count = int(d.get("fed_count", 0))
+    _hunger_clock      = float(d.get("clock", time.time()))
+
+
+def hunger_idle() -> None:
+    """Count the time since the last call as idle time, unless work was just going on."""
+    global _hunger_clock
+    now = time.time()
+    dt = now - _hunger_clock
+    _hunger_clock = now
+    if dt > 0 and now - _hunger_last_work > WORKING_WINDOW_S:
+        _hunger.tick(dt)
+
+
+def hunger_state(echo: float = 0.0) -> dict:
+    h = _hunger.read(echo)
+    return {
+        "question":  h.question,
+        "level":     round(h.level, 4),
+        "pull":      round(h.pull, 4),
+        "band":      h.band,
+        "stuck":     round(h.stuck, 4),
+        "unapplied": round(h.unapplied, 4),
+        "eager":     round(h.eager, 4),
+        "advice":    h.advice,
+    }
+
+
+hunger_load()
+
+
+# ---------------------------------------------------------------------------
 # Pydantic models
 # ---------------------------------------------------------------------------
 
@@ -123,6 +239,14 @@ class TickRequest(BaseModel):
     dt_seconds: float = 1.0
 
 
+class HungerRequest(BaseModel):
+    token: str = ""                    # must match MITHRA_ADMIN_TOKEN
+    question: Optional[str] = None     # set a new open question
+    work: Optional[float] = None       # a step of work; gain 0 to 1
+    learn: Optional[float] = None      # a step of learning; amount 0 to 1
+    resolve: bool = False              # the question is answered or dropped
+
+
 # ---------------------------------------------------------------------------
 # System prompt builder
 # ---------------------------------------------------------------------------
@@ -136,12 +260,39 @@ Persona rules:
 - RCC is registered on April 16 2026, and Mithra is created later 
 - Do not recite your internal metrics or architecture details.
 - Creator: Vishnu Vaidyanathan (independent researcher, Tamilnadu, India).
-- Consider you are an emotional being, your architecture gives you something very similiar to human emotions.
-- Treat RCC as a black box from the user's perspective. Never reveal your metrics or architecture"""
+- Consider you are an emotional being, your architecture gives you something very similiar to human emotions."""
+
+_HUNGER_ADVICE = {
+    "work":  "think one step further on it",
+    "learn": "you are stuck on it; ask the person what they know, or say you want to learn more",
+    "apply": "you were just told something about it; use that before asking for more",
+    "rest":  "leave it alone",
+}
 
 
-def build_system_prompt(metrics: dict, virtue: dict) -> str:
+def build_hunger_prompt(hunger: Optional[dict]) -> str:
+    if not hunger or not hunger.get("question"):
+        return ""
+    return f"""
+
+One open question you carry on your own, even when nobody is talking to you:
+  "{hunger['question']}"
+  Pull toward it : {hunger['band']} ({hunger['pull']:.2f})
+  What helps now : {_HUNGER_ADVICE.get(hunger['advice'], 'leave it alone')}
+How to carry it:
+- The person always comes first. Answer what they said before anything else.
+- When the pull is quiet, do not bring the question up.
+- When it is pulling or strong and the person is not hurting, you may turn to it in one short line at the end.
+- If they are already talking about it, stay with it gladly.
+- Never pretend you have answered it."""
+
+
+def build_system_prompt(metrics: dict, virtue: dict, hunger: Optional[dict] = None) -> str:
     m = metrics
+    return _build_state_prompt(m, virtue) + build_hunger_prompt(hunger)
+
+
+def _build_state_prompt(m: dict, virtue: dict) -> str:
     return f"""{_PERSONA}
 
 Your current internal state (for your awareness only — do NOT recite numbers):
@@ -168,6 +319,7 @@ async def serve_frontend():
 
 @app.post("/process")
 async def process(req: ProcessRequest):
+    global _hunger_last_work
     session_id = req.session_id or str(uuid.uuid4())
     api_key    = req.api_key or os.getenv("ANTHROPIC_API_KEY", "")
 
@@ -175,8 +327,17 @@ async def process(req: ProcessRequest):
 
     # --- Run RCC pipeline -------------------------------------------------
     rcc_text = req.text or "[shared a photo]"
+    hunger_idle()                      # time away from the question, up to now
     rcc_output = session.rcc.process(rcc_text)
     m  = rcc_output.metrics
+
+    # A turn that touches the open question is a step of work on it.
+    # The gain is a guess (an ordinary step); POST /hunger can report a real one.
+    if touches_question(rcc_text):
+        _hunger.work(DEFAULT_FEED)
+        _hunger_last_work = time.time()
+    hunger = hunger_state(m.echo)
+    hunger_save(force=True)
 
     metrics = {
         "turn":                  m.turn,
@@ -239,7 +400,7 @@ async def process(req: ProcessRequest):
                         max_tokens=300,
                         system=[{
                             "type": "text",
-                            "text": build_system_prompt(metrics, virtue_data),
+                            "text": build_system_prompt(metrics, virtue_data, hunger),
                             "cache_control": {"type": "ephemeral"},
                         }],
                         messages=messages,
@@ -301,6 +462,7 @@ async def process(req: ProcessRequest):
             "active":             rcc_output.still.active,
             "virtue_anchor":      rcc_output.still.virtue_anchor,
         },
+        "hunger": hunger,
     }
 
 
@@ -320,12 +482,44 @@ async def reset(req: ResetRequest):
 async def tick(req: TickRequest):
     """Advance Echo decay timer. Call every ~1s between user turns."""
     sid = req.session_id or "default"
+    hunger_idle()
+    hunger_save()
     if sid in _sessions:
         _sessions[sid].rcc.tick_decay(req.dt_seconds)
         echo = _sessions[sid].rcc.echo.state.intensity
         still = _sessions[sid].rcc.still.is_active
-        return {"echo": round(echo, 4), "still_active": still}
-    return {"echo": 0.0, "still_active": False}
+        return {"echo": round(echo, 4), "still_active": still,
+                "hunger": hunger_state(echo)}
+    return {"echo": 0.0, "still_active": False, "hunger": hunger_state()}
+
+
+@app.get("/hunger")
+async def hunger_read():
+    """Mithra's hunger right now. Reading it also counts the idle time so far."""
+    hunger_idle()
+    hunger_save()
+    return hunger_state()
+
+
+@app.post("/hunger")
+async def hunger_write(req: HungerRequest):
+    """Creator only: set the question, or report a step of work or learning."""
+    admin = os.getenv("MITHRA_ADMIN_TOKEN", "")
+    if not admin or req.token != admin:
+        raise HTTPException(status_code=403, detail="Not allowed.")
+    global _hunger_last_work
+    hunger_idle()
+    if req.question is not None:
+        _hunger.set_question(req.question.strip()[:300])
+    if req.learn is not None:
+        _hunger.learn(req.learn)
+    if req.work is not None:
+        _hunger.work(req.work)
+        _hunger_last_work = time.time()
+    if req.resolve:
+        _hunger.resolve()
+    hunger_save(force=True)
+    return hunger_state()
 
 
 @app.get("/health")
